@@ -1,0 +1,353 @@
+name: FastAPI CI/CD Pipeline
+
+# เมื่อไหร่ที่จะรัน workflow
+on:
+  push:
+    branches: [ main, develop, staging ]
+    paths:
+      - 'main.py'
+      - 'requirements.txt'
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [ main, develop ]
+
+# Environment variables
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/fastapi-app
+
+jobs:
+  # ========== JOB 1: Code Quality & Tests ==========
+  test:
+    name: Test FastAPI Application
+    runs-on: ubuntu-latest
+
+    # Service containers for testing
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: testdb
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip packages
+        uses: actions/cache@v3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx
+
+      - name: Lint with flake8 (optional)
+        run: |
+          pip install flake8
+          # Stop the build if there are Python syntax errors or undefined names
+          flake8 main.py --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Exit-zero treats all errors as warnings
+          flake8 main.py --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        continue-on-error: true
+
+      - name: Test API endpoints
+        env:
+          DATABASE_URL: postgresql://user:password@localhost:5432/testdb
+        run: |
+          python -c "
+          import time
+          import os
+          from fastapi import FastAPI
+          from fastapi.testclient import TestClient
+
+          # Import your app
+          import sys
+          sys.path.insert(0, '.')
+          from main import app, engine, Base
+
+          # Create tables
+          Base.metadata.create_all(bind=engine)
+
+          # Create test client
+          client = TestClient(app)
+
+          # Test root endpoint
+          response = client.get('/')
+          assert response.status_code == 200
+          print('✅ GET / passed')
+
+          # Test health check
+          response = client.get('/health')
+          assert response.status_code == 200
+          print('✅ GET /health passed')
+
+          # Test create user (POST)
+          response = client.post('/users/', json={'name': 'Test User', 'email': 'test@example.com'})
+          assert response.status_code == 200
+          print('✅ POST /users/ passed')
+
+          # Test get users (GET)
+          response = client.get('/users/')
+          assert response.status_code == 200
+          print('✅ GET /users/ passed')
+
+          print('\\n✅ All tests passed!')
+          "
+
+      - name: Test Docker build
+        run: |
+          docker build -t fastapi-test:latest .
+          echo "✅ Docker build successful"
+
+      - name: Test Docker image
+        run: |
+          # Create a test network
+          docker network create test-network || true
+
+          # Run FastAPI container
+          docker run -d \
+            --name fastapi-test-container \
+            --network test-network \
+            -p 8000:8000 \
+            -e DATABASE_URL="postgresql://user:password@postgres:5432/testdb" \
+            fastapi-test:latest
+
+          # Wait for app to start
+          sleep 10
+
+          # Test the running container
+          curl -f http://localhost:8000/health || exit 1
+          echo "✅ Container health check passed"
+
+          # Cleanup
+          docker stop fastapi-test-container
+          docker rm fastapi-test-container
+          docker network rm test-network || true
+
+  # ========== JOB 2: Build & Push Docker Image ==========
+  build-and-push:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: test  # รอจนกว่า test ผ่าน
+    if: github.event_name == 'push'  # เฉพาะเมื่อ push (ไม่ใช่ PR)
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image digest
+        run: |
+          echo "📦 Image pushed successfully!"
+          echo "Repository: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          echo "Tags:"
+          echo "  - ${{ github.sha }}"
+          echo "  - latest"
+          echo "  - ${{ github.ref_name }}"
+
+  # ========== JOB 3: Security Scanning (Optional) ==========
+  security-scan:
+    name: Security Scanning
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+        continue-on-error: true
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+        continue-on-error: true
+
+  # ========== JOB 4: Deploy to Docker Compose (Optional) ==========
+  deploy:
+    name: Deploy to Server
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          script: |
+            cd ${{ secrets.PROJECT_PATH }}
+
+            # Pull latest changes
+            git pull origin main
+
+            # Pull latest image
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+            # Update docker-compose.yml with latest image
+            sed -i 's|image:.*fastapi-app.*|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest|g' docker-compose.yml
+
+            # Restart services
+            docker-compose down
+            docker-compose up -d
+
+            # Check health
+            sleep 10
+            curl -f http://localhost:8000/health || exit 1
+
+            echo "✅ Deployment successful!"
+        continue-on-error: true
+
+  # ========== JOB 5: Summary & Notifications ==========
+  summary:
+    name: Pipeline Summary
+    runs-on: ubuntu-latest
+    needs: [ test, build-and-push ]
+    if: always()
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Print Summary
+        run: |
+          echo "========================================="
+          echo "🎉 FastAPI CI/CD Pipeline Summary"
+          echo "========================================="
+          echo ""
+          echo "📊 Workflow Status:"
+          echo "   Test Job: ${{ needs.test.result }}"
+          echo "   Build & Push Job: ${{ needs.build-and-push.result }}"
+          echo ""
+          echo "📦 Docker Image Information:"
+          echo "   Repository: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          echo "   Tags:"
+          echo "     - ${{ github.sha }}"
+          echo "     - latest"
+          echo "     - ${{ github.ref_name }}"
+          echo ""
+          echo "🚀 Next Steps:"
+          echo "   1. Pull image: docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          echo "   2. Run with Compose: docker-compose up -d"
+          echo "   3. Test: curl http://localhost:8000/health"
+          echo ""
+          echo "📚 Access URLs:"
+          echo "   FastAPI API: http://localhost:8000"
+          echo "   FastAPI Docs: http://localhost:8000/docs"
+          echo "   pgAdmin: http://localhost:5050"
+          echo ""
+          echo "========================================="
+
+      - name: Notify on Slack (Optional)
+        uses: slackapi/slack-github-action@v1.24.0
+        if: always()
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+          payload: |
+            {
+              "text": "FastAPI CI/CD Pipeline",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*FastAPI CI/CD Pipeline*\n*Status:* ${{ needs.build-and-push.result }}"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n${{ github.ref_name }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Commit:*\n${{ github.sha }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Author:*\n${{ github.actor }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Build:*\nTests: ${{ needs.test.result }}\nBuild: ${{ needs.build-and-push.result }}"
+                    }
+                  ]
+                }
+              ]
+            }
+        continue-on-error: true
